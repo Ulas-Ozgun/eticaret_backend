@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
+using Pgvector;
 using bitirme_projesi.Data;
 
 #nullable disable
@@ -20,6 +21,7 @@ namespace bitirme_projesi.Migrations
                 .HasAnnotation("ProductVersion", "9.0.9")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
+            NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "vector");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
             modelBuilder.Entity("bitirme_projesi.Models.Beden", b =>
@@ -216,6 +218,9 @@ namespace bitirme_projesi.Migrations
                     b.Property<string>("ImageUrl")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<Vector>("ImageVector")
+                        .HasColumnType("vector(512)");
 
                     b.Property<bool>("IsApproved")
                         .HasColumnType("boolean");
