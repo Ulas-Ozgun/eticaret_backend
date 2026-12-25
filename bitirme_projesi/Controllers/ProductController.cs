@@ -1,4 +1,7 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using bitirme_projesi.Auth;
 using Microsoft.EntityFrameworkCore;
 using bitirme_projesi.Data;
 using bitirme_projesi.Models;
@@ -19,6 +22,7 @@ namespace bitirme_projesi.Controllers
     {
         private readonly AppDbContext _context;
         private readonly IWebHostEnvironment _env;
+        private readonly MediaStorage _media;
         private readonly GeminiService _geminiService;
         private readonly HuggingFaceEmbeddingService _embeddingService;
         private readonly IServiceScopeFactory _scopeFactory;
@@ -30,6 +34,7 @@ namespace bitirme_projesi.Controllers
         public ProductController(
             AppDbContext context,
             IWebHostEnvironment env,
+            MediaStorage media,
             GeminiService geminiService,
             HuggingFaceEmbeddingService embeddingService,
             IServiceScopeFactory scopeFactory,
@@ -37,6 +42,7 @@ namespace bitirme_projesi.Controllers
         {
             _context = context;
             _env = env;
+            _media = media;
             _geminiService = geminiService;
             _embeddingService = embeddingService;
             _scopeFactory = scopeFactory;
@@ -52,16 +58,19 @@ namespace bitirme_projesi.Controllers
                 .Include(p => p.Category)
                 .Include(p => p.SubCategory)
                 .Include(p => p.Seller)
-                .Where(p => includePending == true || p.IsApproved)  // 🔹 Sadece onaylanmış ürünler (admin paneli için includePending=true)
-                .OrderByDescending(p => p.Id);
+                .AsQueryable();
 
-            // Eğer limit verilmişse uygula
+            query = ApplyCatalogVisibility(query, includePending == true);
+
+            query = query.OrderByDescending(p => p.Id);
+
             if (limit.HasValue && limit.Value > 0)
             {
-                query = (IOrderedQueryable<Product>)query.Take(limit.Value);
+                query = query.OrderByDescending(p => p.Id).Take(Math.Min(limit.Value, 100));
             }
 
             var products = query.ToList();
+            StripSensitiveProductData(products);
             return Ok(products);
         }
 
@@ -83,6 +92,7 @@ namespace bitirme_projesi.Controllers
             if (block < 1) block = 1;
             if (page < 1) page = 1;
             if (pageSize < 1) pageSize = 20;
+            if (pageSize > 60) pageSize = 60;
 
             int effectiveBlockSize = Math.Max(blockSize, pageSize);
             int maxPagesInBlock = Math.Max(1, effectiveBlockSize / pageSize);
@@ -95,10 +105,21 @@ namespace bitirme_projesi.Controllers
                 .Include(p => p.Seller)
                 .AsQueryable();
 
+            if (includePending && !CurrentUser.IsAdmin(User) && !CurrentUser.IsSeller(User))
+                includePending = false;
+
             if (sellerId.HasValue)
+            {
+                var currentId = CurrentUser.GetUserId(User);
+                if (!CurrentUser.IsAdmin(User) && currentId != sellerId.Value)
+                    return StatusCode(403, new { message = "Sadece kendi ürünlerinizi listeleyebilirsiniz." });
+
                 query = query.Where(p => p.SellerId == sellerId.Value);
-            else if (!includePending)
-                query = query.Where(p => p.IsApproved);
+            }
+            else
+            {
+                query = ApplyCatalogVisibility(query, includePending);
+            }
 
             if (categoryId.HasValue && categoryId.Value > 0)
                 query = query.Where(p => p.CategoryId == categoryId.Value);
@@ -211,7 +232,7 @@ namespace bitirme_projesi.Controllers
         public async Task<IActionResult> GetRelatedProducts(int id, [FromQuery] int limit = 10)
         {
             var product = await _context.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
-            if (product == null)
+            if (product == null || !CanViewProduct(product))
                 return NotFound();
 
             var candidateIds = await _context.Products
@@ -259,7 +280,7 @@ namespace bitirme_projesi.Controllers
                 .Include(p => p.Seller)
                 .FirstOrDefault(p => p.Id == id);
 
-            if (product == null)
+            if (product == null || !CanViewProduct(product))
                 return NotFound(new { message = "Ürün bulunamadı." });
 
             // 🔹 AI özet cache kontrolü
@@ -282,7 +303,7 @@ namespace bitirme_projesi.Controllers
                     .Select(r => r.Comment)
                     .ToList();
 
-                if (topReviews.Count > 0)
+                if (topReviews.Count > 0 && _geminiService.IsConfigured)
                 {
                     // İstek yanıtını geciktirmemek için Gemini özet üretimini arka planda yap.
                     var sem = AiLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
@@ -333,6 +354,9 @@ namespace bitirme_projesi.Controllers
                                 }
 
                                 var summary = await gemini.SummarizeReviews(comments);
+                                if (string.IsNullOrWhiteSpace(summary))
+                                    return;
+
                                 p.AiSummary = summary;
                                 p.AiSummaryUpdatedAt = checkNow;
                                 await db.SaveChangesAsync();
@@ -364,44 +388,47 @@ namespace bitirme_projesi.Controllers
                 }
             }
 
+            StripSensitiveProductData(product);
             return Ok(product);
         }
 
-        // 🔹 Helper: Kullanıcı bilgisini al (Header'dan veya Query'den)
-        private (int? userId, string? role) GetUserInfo()
+        private static void StripSensitiveProductData(Product product)
         {
-            // Header'dan userId ve role al
-            var userIdHeader = Request.Headers["X-User-Id"].FirstOrDefault();
-            var roleHeader = Request.Headers["X-User-Role"].FirstOrDefault();
-            
-            if (int.TryParse(userIdHeader, out var userId))
+            product.ImageVector = null;
+            if (product.Seller != null)
             {
-                return (userId, roleHeader);
+                product.Seller.Password = null;
+                product.Seller.Email = null;
             }
-            
-            // Query parameter'dan dene
-            var userIdQuery = Request.Query["userId"].FirstOrDefault();
-            if (int.TryParse(userIdQuery, out userId))
-            {
-                return (userId, roleHeader);
-            }
-            
-            return (null, null);
         }
 
+        private static void StripSensitiveProductData(IEnumerable<Product> products)
+        {
+            foreach (var product in products)
+                StripSensitiveProductData(product);
+        }
+
+        private (int? userId, string? role) GetUserInfo()
+        {
+            return (CurrentUser.GetUserId(User), CurrentUser.GetRole(User));
+        }
+
+        [Authorize]
+        [EnableRateLimiting("search")]
         [HttpPost("/api/products/visual-search")]
         [Consumes("multipart/form-data")]
-        [RequestSizeLimit(15 * 1024 * 1024)]
+        [RequestSizeLimit(5 * 1024 * 1024)]
         public async Task<IActionResult> VisualSearch(
             [FromForm(Name = "image")] IFormFile image,
             CancellationToken cancellationToken)
         {
-            if (image == null || image.Length == 0)
-                return BadRequest(new { message = "Görsel (image) zorunludur." });
+            var imageError = ImageUploadValidator.Validate(image, required: true);
+            if (imageError != null)
+                return BadRequest(new { message = imageError });
 
             var queryVector = await _embeddingService.GetImageEmbeddingAsync(image, cancellationToken);
             if (queryVector == null)
-                return StatusCode(503, new { message = "Görsel vektöre dönüştürülemedi. Yerel embedding servisinin (http://127.0.0.1:8000) çalıştığından emin olun." });
+                return StatusCode(503, new { message = "Görsel arama servisi şu an yanıt vermiyor." });
 
             try
             {
@@ -415,9 +442,11 @@ namespace bitirme_projesi.Controllers
             }
         }
 
+        [Authorize]
+        [EnableRateLimiting("search")]
         [HttpPost("search-by-image")]
         [Consumes("multipart/form-data")]
-        [RequestSizeLimit(15 * 1024 * 1024)]
+        [RequestSizeLimit(5 * 1024 * 1024)]
         public async Task<IActionResult> SearchByImage(
             [FromForm] ImageSearchRequest request,
             CancellationToken cancellationToken)
@@ -426,12 +455,13 @@ namespace bitirme_projesi.Controllers
                 return BadRequest(new { message = "İstek gövdesi (multipart/form-data) zorunludur." });
 
             var image = request.Image;
-            if (image == null || image.Length == 0)
-                return BadRequest(new { message = "Görsel (Image) zorunludur." });
+            var imageError = ImageUploadValidator.Validate(image, required: true);
+            if (imageError != null)
+                return BadRequest(new { message = imageError });
 
             var queryVector = await _embeddingService.GetImageEmbeddingAsync(image, cancellationToken);
             if (queryVector == null)
-                return StatusCode(503, new { message = "Görsel vektöre dönüştürülemedi. Yerel embedding servisinin (http://127.0.0.1:8000/embed) çalıştığından emin olun." });
+                return StatusCode(503, new { message = "Görsel arama servisi şu an yanıt vermiyor." });
 
             try
             {
@@ -445,7 +475,7 @@ namespace bitirme_projesi.Controllers
             }
         }
 
-        private async Task<List<Product>> SearchSimilarProductsByImageVectorAsync(
+        private async Task<List<object>> SearchSimilarProductsByImageVectorAsync(
             Vector queryVector,
             CancellationToken cancellationToken)
         {
@@ -453,18 +483,32 @@ namespace bitirme_projesi.Controllers
                 .AsNoTracking()
                 .Include(p => p.Category)
                 .Include(p => p.SubCategory)
-                .Include(p => p.Seller)
                 .Where(p => p.IsApproved && p.ImageVector != null)
                 .OrderBy(p => p.ImageVector!.CosineDistance(queryVector))
                 .Take(10)
+                .Select(p => new
+                {
+                    p.Id,
+                    p.Name,
+                    p.Description,
+                    p.Price,
+                    p.OldPrice,
+                    p.ImageUrl,
+                    p.Stock,
+                    p.Status,
+                    p.CategoryId,
+                    CategoryName = p.Category != null ? p.Category.Name : null,
+                    p.SubCategoryId,
+                    SubCategoryName = p.SubCategory != null ? p.SubCategory.Name : null,
+                    p.SellerId,
+                    p.IsApproved
+                })
                 .ToListAsync(cancellationToken);
 
-            foreach (var p in products)
-                p.ImageVector = null;
-
-            return products;
+            return products.Cast<object>().ToList();
         }
 
+        [Authorize(Roles = "Admin")]
         [HttpPost("/api/products/generate-all-embeddings")]
         public async Task<IActionResult> GenerateAllEmbeddings(CancellationToken cancellationToken)
         {
@@ -516,33 +560,30 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 3️⃣ Yeni ürün ekle (FormData ile)
+        [Authorize(Roles = "Admin,Satıcı")]
         [HttpPost("add-with-image")]
-        public async Task<IActionResult> AddProductWithImage([FromForm] ProductCreateDto model, [FromQuery] int? userId = null)
+        public async Task<IActionResult> AddProductWithImage([FromForm] ProductCreateDto model)
         {
             if (!ModelState.IsValid)
                 return BadRequest(ModelState);
 
-            // Kullanıcı bilgisini al
-            var (currentUserId, userRole) = GetUserInfo();
-            var sellerId = userId ?? currentUserId;
+            if (string.IsNullOrWhiteSpace(model.Name) || model.Price <= 0 || model.Stock < 0)
+                return BadRequest(new { message = "Ürün adı, pozitif fiyat ve geçerli stok zorunludur." });
 
-            // Satıcı veya Admin kontrolü
-            bool isAdmin = false;
-            if (sellerId.HasValue)
-            {
-                var user = await _context.Users.FindAsync(sellerId.Value);
-                if (user == null)
-                    return BadRequest(new { message = "Kullanıcı bulunamadı." });
-                
-                if (user.Role != "Admin" && user.Role != "Satıcı")
-                    return Forbid("Sadece Admin veya Satıcı ürün ekleyebilir.");
-                
-                isAdmin = user.Role == "Admin";
-            }
+            var imageError = ImageUploadValidator.Validate(model.ImageFile);
+            if (imageError != null)
+                return BadRequest(new { message = imageError });
+
+            var (currentUserId, userRole) = GetUserInfo();
+            if (!currentUserId.HasValue)
+                return Unauthorized();
+
+            var sellerId = currentUserId;
+            bool isAdmin = userRole == "Admin";
 
             var product = new Product
             {
-                Name = model.Name,
+                Name = model.Name.Trim(),
                 Description = model.Description,
                 Price = model.Price,
                 Stock = model.Stock,
@@ -553,23 +594,8 @@ namespace bitirme_projesi.Controllers
                 IsApproved = isAdmin  // 🔹 Admin eklediyse true, Satıcı eklediyse false (onay bekliyor)
             };
 
-            // 🔹 Resim yükleme
             if (model.ImageFile != null && model.ImageFile.Length > 0)
-            {
-                var uploadsFolder = Path.Combine(_env.WebRootPath, "images");
-                if (!Directory.Exists(uploadsFolder))
-                    Directory.CreateDirectory(uploadsFolder);
-
-                var uniqueFileName = Guid.NewGuid().ToString() + Path.GetExtension(model.ImageFile.FileName);
-                var filePath = Path.Combine(uploadsFolder, uniqueFileName);
-
-                using (var stream = new FileStream(filePath, FileMode.Create))
-                {
-                    await model.ImageFile.CopyToAsync(stream);
-                }
-
-                product.ImageUrl = $"images/{uniqueFileName}";
-            }
+                product.ImageUrl = await ImageUploadValidator.SaveAsync(model.ImageFile, _media.Root);
 
             _context.Products.Add(product);
             await _context.SaveChangesAsync();
@@ -601,34 +627,35 @@ namespace bitirme_projesi.Controllers
             }
 
             await _context.SaveChangesAsync();
+            QueueEmbedding(product.Id);
 
+            StripSensitiveProductData(product);
             return Ok(new { message = "✅ Ürün başarıyla eklendi!", product });
         }
 
         // 🔹 4️⃣ Ürün güncelle (FormData ile)
+        [Authorize(Roles = "Admin,Satıcı")]
         [HttpPut("{id}")]
-        public async Task<IActionResult> UpdateProduct(int id, [FromForm] ProductUpdateDto model, [FromQuery] int? userId = null)
+        public async Task<IActionResult> UpdateProduct(int id, [FromForm] ProductUpdateDto model)
         {
             var product = await _context.Products.Include(p => p.Seller).FirstOrDefaultAsync(p => p.Id == id);
             if (product == null) return NotFound(new { message = "Ürün bulunamadı." });
 
-            // Yetkilendirme kontrolü
             var (currentUserId, userRole) = GetUserInfo();
-            var requestUserId = userId ?? currentUserId;
+            if (!currentUserId.HasValue)
+                return Unauthorized();
 
-            if (requestUserId.HasValue)
-            {
-                var user = await _context.Users.FindAsync(requestUserId.Value);
-                if (user == null)
-                    return BadRequest(new { message = "Kullanıcı bulunamadı." });
+            if (userRole == "Satıcı" && product.SellerId != currentUserId.Value)
+                return StatusCode(403, new { message = "Sadece kendi ürünlerinizi düzenleyebilirsiniz." });
 
-                // Admin her ürünü düzenleyebilir, Satıcı sadece kendi ürünlerini
-                if (user.Role == "Satıcı" && product.SellerId != requestUserId.Value)
-                    return Forbid("Sadece kendi ürünlerinizi düzenleyebilirsiniz.");
-                
-                if (user.Role != "Admin" && user.Role != "Satıcı")
-                    return Forbid("Sadece Admin veya Satıcı ürün düzenleyebilir.");
-            }
+            var imageError = ImageUploadValidator.Validate(model.ImageFile);
+            if (imageError != null)
+                return BadRequest(new { message = imageError });
+
+            if (model.Price.HasValue && model.Price.Value <= 0)
+                return BadRequest(new { message = "Fiyat pozitif olmalıdır." });
+            if (model.Stock.HasValue && model.Stock.Value < 0)
+                return BadRequest(new { message = "Stok negatif olamaz." });
 
             // Alanlar geldiyse güncelle
             if (model.Name != null) product.Name = model.Name;
@@ -645,25 +672,19 @@ namespace bitirme_projesi.Controllers
             }
 
             if (model.Stock.HasValue) product.Stock = model.Stock.Value;
+
+            if (userRole == "Satıcı")
+                product.IsApproved = false;
             if (model.CategoryId.HasValue) product.CategoryId = model.CategoryId.Value;
 
             product.SubCategoryId = model.SubCategoryId ?? product.SubCategoryId;  // ⭐ EKLENDİ
 
             product.Status = product.Stock > 0 ? "Stokta var" : "Tükendi";
 
-            // Yeni resim geldiyse değiştir
             if (model.ImageFile != null && model.ImageFile.Length > 0)
             {
-                var uploadsFolder = Path.Combine(_env.WebRootPath, "images");
-                if (!Directory.Exists(uploadsFolder)) Directory.CreateDirectory(uploadsFolder);
-
-                var uniqueFileName = Guid.NewGuid() + Path.GetExtension(model.ImageFile.FileName);
-                var filePath = Path.Combine(uploadsFolder, uniqueFileName);
-
-                using var stream = new FileStream(filePath, FileMode.Create);
-                await model.ImageFile.CopyToAsync(stream);
-
-                product.ImageUrl = $"images/{uniqueFileName}";
+                product.ImageUrl = await ImageUploadValidator.SaveAsync(model.ImageFile, _media.Root);
+                product.ImageVector = null;
             }
 
             // Beden güncelle
@@ -687,33 +708,39 @@ namespace bitirme_projesi.Controllers
             }
 
             await _context.SaveChangesAsync();
+            if (model.ImageFile != null && model.ImageFile.Length > 0)
+                QueueEmbedding(product.Id);
+            StripSensitiveProductData(product);
             return Ok(new { message = "✏️ Ürün başarıyla güncellendi!", product });
         }
 
         // 🔹 5️⃣ Ürün sil
+        [Authorize(Roles = "Admin,Satıcı")]
         [HttpDelete("{id}")]
-        public async Task<IActionResult> DeleteProduct(int id, [FromQuery] int? userId = null)
+        public async Task<IActionResult> DeleteProduct(int id)
         {
             var product = await _context.Products.Include(p => p.Seller).FirstOrDefaultAsync(p => p.Id == id);
             if (product == null)
                 return NotFound(new { message = "Ürün bulunamadı." });
 
-            // Yetkilendirme kontrolü
             var (currentUserId, userRole) = GetUserInfo();
-            var requestUserId = userId ?? currentUserId;
+            if (!currentUserId.HasValue)
+                return Unauthorized();
 
-            if (requestUserId.HasValue)
+            if (userRole == "Satıcı" && product.SellerId != currentUserId.Value)
+                return StatusCode(403, new { message = "Sadece kendi ürünlerinizi silebilirsiniz." });
+
+            if (userRole != "Admin" && userRole != "Satıcı")
+                return StatusCode(403, new { message = "Sadece Admin veya Satıcı ürün silebilir." });
+
+            var hasOrders = await _context.Orders.AnyAsync(o => o.ProductId == id);
+            if (hasOrders)
             {
-                var user = await _context.Users.FindAsync(requestUserId.Value);
-                if (user == null)
-                    return BadRequest(new { message = "Kullanıcı bulunamadı." });
-
-                // Admin her ürünü silebilir, Satıcı sadece kendi ürünlerini
-                if (user.Role == "Satıcı" && product.SellerId != requestUserId.Value)
-                    return Forbid("Sadece kendi ürünlerinizi silebilirsiniz.");
-                
-                if (user.Role != "Admin" && user.Role != "Satıcı")
-                    return Forbid("Sadece Admin veya Satıcı ürün silebilir.");
+                product.IsApproved = false;
+                product.Stock = 0;
+                product.Status = "Tükendi";
+                await _context.SaveChangesAsync();
+                return Ok(new { message = "Ürünün sipariş geçmişi olduğu için yayından kaldırıldı." });
             }
 
             _context.Products.Remove(product);
@@ -730,9 +757,14 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 6️⃣ Satıcının kendi ürünlerini getir
+        [Authorize(Roles = "Admin,Satıcı")]
         [HttpGet("seller/{sellerId}")]
         public IActionResult GetSellerProducts(int sellerId)
         {
+            var currentId = CurrentUser.GetUserId(User);
+            if (!CurrentUser.IsAdmin(User) && currentId != sellerId)
+                return StatusCode(403, new { message = "Sadece kendi ürünlerinizi görebilirsiniz." });
+
             var products = _context.Products
                 .AsNoTracking()
                 .Include(p => p.Category)
@@ -742,10 +774,12 @@ namespace bitirme_projesi.Controllers
                 .OrderByDescending(p => p.Id)
                 .ToList();
 
+            StripSensitiveProductData(products);
             return Ok(products);
         }
 
         // 🔹 7️⃣ Bekleyen ürünleri getir (Admin için)
+        [Authorize(Roles = "Admin")]
         [HttpGet("pending")]
         public IActionResult GetPendingProducts()
         {
@@ -776,6 +810,7 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 8️⃣ Ürünü onayla (Admin)
+        [Authorize(Roles = "Admin")]
         [HttpPost("{id}/approve")]
         public async Task<IActionResult> ApproveProduct(int id)
         {
@@ -786,10 +821,12 @@ namespace bitirme_projesi.Controllers
             product.IsApproved = true;
             await _context.SaveChangesAsync();
 
+            StripSensitiveProductData(product);
             return Ok(new { message = "✅ Ürün onaylandı ve yayınlandı!", product });
         }
 
         // 🔹 9️⃣ Ürünü reddet (Admin)
+        [Authorize(Roles = "Admin")]
         [HttpPost("{id}/reject")]
         public async Task<IActionResult> RejectProduct(int id, [FromQuery] string? reason = null)
         {
@@ -797,14 +834,24 @@ namespace bitirme_projesi.Controllers
             if (product == null)
                 return NotFound(new { message = "Ürün bulunamadı." });
 
-            // Ürünü sil (veya IsApproved=false bırak, ama biz silelim)
-            _context.Products.Remove(product);
+            var hasOrders = await _context.Orders.AnyAsync(o => o.ProductId == id);
+            if (hasOrders)
+            {
+                product.IsApproved = false;
+                product.Stock = 0;
+                product.Status = "Tükendi";
+            }
+            else
+            {
+                _context.Products.Remove(product);
+            }
             await _context.SaveChangesAsync();
 
-            return Ok(new { message = "❌ Ürün reddedildi ve silindi.", reason });
+            return Ok(new { message = "❌ Ürün reddedildi.", reason });
         }
 
         // 🔹 🔟 Tüm mevcut ürünleri onayla (Admin - Tek seferlik işlem)
+        [Authorize(Roles = "Admin")]
         [HttpPost("approve-all")]
         public async Task<IActionResult> ApproveAllProducts()
         {
@@ -841,9 +888,13 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 Kategoriye göre tüm ürünleri sil (Toplu silme)
+        [Authorize(Roles = "Admin")]
         [HttpDelete("by-category/{categoryId}")]
-        public async Task<IActionResult> DeleteProductsByCategory(int categoryId)
+        public async Task<IActionResult> DeleteProductsByCategory(int categoryId, [FromQuery] bool confirm = false)
         {
+            if (!confirm)
+                return BadRequest(new { message = "Toplu silme için confirm=true gönderin." });
+
             try
             {
                 var products = await _context.Products
@@ -885,9 +936,13 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 Tüm ürünleri sil (Dikkatli kullan!)
+        [Authorize(Roles = "Admin")]
         [HttpDelete("delete-all")]
-        public async Task<IActionResult> DeleteAllProducts()
+        public async Task<IActionResult> DeleteAllProducts([FromQuery] bool confirm = false)
         {
+            if (!confirm)
+                return BadRequest(new { message = "Tüm ürünleri silmek için confirm=true gönderin." });
+
             try
             {
                 var allProducts = await _context.Products.ToListAsync();
@@ -901,7 +956,7 @@ namespace bitirme_projesi.Controllers
                 // Tüm ilişkili verileri sil
                 _context.urun_beden.RemoveRange(_context.urun_beden);
                 _context.urun_numara.RemoveRange(_context.urun_numara);
-                _context.CartItems.RemoveRange(_context.CartItems);
+                _context.Carts.RemoveRange(_context.Carts);
                 _context.Favorites.RemoveRange(_context.Favorites);
                 _context.Orders.RemoveRange(_context.Orders);
                 _context.Reviews.RemoveRange(_context.Reviews);
@@ -924,9 +979,13 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 Import Products from JSON (Dataset import)
+        [Authorize(Roles = "Admin")]
         [HttpPost("import-from-dataset")]
-        public async Task<IActionResult> ImportProductsFromDataset()
+        public async Task<IActionResult> ImportProductsFromDataset([FromQuery] bool confirm = false)
         {
+            if (!confirm)
+                return BadRequest(new { message = "Toplu içe aktarma için confirm=true gönderin." });
+
             try
             {
                 var jsonPath = Path.Combine(_env.ContentRootPath, "products_import.json");
@@ -1016,6 +1075,57 @@ namespace bitirme_projesi.Controllers
             {
                 return StatusCode(500, new { message = "Import sırasında hata oluştu.", error = ex.Message });
             }
+        }
+
+        private IQueryable<Product> ApplyCatalogVisibility(IQueryable<Product> query, bool includePending)
+        {
+            if (includePending && CurrentUser.IsAdmin(User))
+                return query;
+
+            if (includePending && CurrentUser.IsSeller(User))
+            {
+                var sellerId = CurrentUser.GetUserId(User);
+                return query.Where(p => p.IsApproved || p.SellerId == sellerId);
+            }
+
+            return query.Where(p => p.IsApproved);
+        }
+
+        private bool CanViewProduct(Product product)
+        {
+            if (product.IsApproved)
+                return true;
+            if (CurrentUser.IsAdmin(User))
+                return true;
+            var userId = CurrentUser.GetUserId(User);
+            return CurrentUser.IsSeller(User) && userId.HasValue && product.SellerId == userId.Value;
+        }
+
+        private void QueueEmbedding(int productId)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var embed = scope.ServiceProvider.GetRequiredService<HuggingFaceEmbeddingService>();
+                    var product = await db.Products.FirstOrDefaultAsync(p => p.Id == productId);
+                    if (product == null || string.IsNullOrWhiteSpace(product.ImageUrl))
+                        return;
+
+                    var vector = await embed.GetImageEmbeddingFromUrlAsync(product.ImageUrl);
+                    if (vector == null)
+                        return;
+
+                    product.ImageVector = vector;
+                    await db.SaveChangesAsync();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Ürün embedding üretilemedi. ProductId={ProductId}", productId);
+                }
+            });
         }
     }
 

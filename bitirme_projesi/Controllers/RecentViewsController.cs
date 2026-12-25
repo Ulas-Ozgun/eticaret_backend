@@ -1,5 +1,7 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using bitirme_projesi.Auth;
 using bitirme_projesi.Data;
 using bitirme_projesi.Models;
 
@@ -7,6 +9,7 @@ namespace bitirme_projesi.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Authorize]
     public class RecentViewsController : ControllerBase
     {
         private readonly AppDbContext _context;
@@ -16,12 +19,21 @@ namespace bitirme_projesi.Controllers
             _context = context;
         }
 
-        // 🔥 Ürün görüntülemesi kaydet — aynı ürün tekrar açılırsa eski kayıt silinir, en güncel tek kayıt en başa (en yeni ViewedAt) gelir
         [HttpPost]
         public IActionResult AddView([FromBody] RecentView view)
         {
-            if (view.UserId <= 0 || view.ProductId <= 0)
+            var currentId = CurrentUser.GetUserId(User);
+            if (currentId == null)
+                return Unauthorized();
+
+            view.UserId = currentId.Value;
+
+            if (view.ProductId <= 0)
                 return BadRequest();
+
+            var product = _context.Products.FirstOrDefault(p => p.Id == view.ProductId);
+            if (product == null || !product.IsApproved)
+                return NotFound(new { message = "Ürün bulunamadı." });
 
             var existing = _context.RecentViews.Where(x =>
                 x.UserId == view.UserId && x.ProductId == view.ProductId);
@@ -35,10 +47,13 @@ namespace bitirme_projesi.Controllers
             return Ok(new { message = "Saved" });
         }
 
-        // 🔥 Son görüntülenenler: ürün başına tek satır (en son bakılan), tarihe göre azalan
         [HttpGet("{userId}")]
         public IActionResult GetRecent(int userId)
         {
+            var currentId = CurrentUser.GetUserId(User);
+            if (currentId != userId)
+                return StatusCode(403, new { message = "Sadece kendi geçmişinizi görebilirsiniz." });
+
             const int limit = 11;
 
             var rows = _context.RecentViews
@@ -54,7 +69,7 @@ namespace bitirme_projesi.Controllers
             {
                 if (!seen.Add(x.ProductId))
                     continue;
-                if (x.Product == null)
+                if (x.Product == null || !x.Product.IsApproved)
                     continue;
                 deduped.Add(x);
                 if (deduped.Count >= limit)
@@ -73,7 +88,5 @@ namespace bitirme_projesi.Controllers
 
             return Ok(result);
         }
-       
-
     }
 }

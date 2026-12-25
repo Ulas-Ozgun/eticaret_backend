@@ -14,6 +14,7 @@ namespace bitirme_projesi.Models
         public decimal Price { get; set; }
         public decimal? OldPrice { get; set; }
         public string ImageUrl { get; set; }
+        public string? ImageCredit { get; set; }
 
         public Vector? ImageVector { get; set; }
 

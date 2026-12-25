@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+numpy
+pillow
+sentence-transformers
+python-multipart

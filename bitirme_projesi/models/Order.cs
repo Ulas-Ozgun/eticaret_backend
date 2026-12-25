@@ -1,5 +1,4 @@
-﻿using System;
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace bitirme_projesi.Models
@@ -23,9 +22,27 @@ namespace bitirme_projesi.Models
 
         public decimal TotalPrice { get; set; }
 
+        public decimal UnitPrice { get; set; }
+
+        public string? ProductName { get; set; }
+
+        public string? ShippingName { get; set; }
+
+        public string? Phone { get; set; }
+
+        public string? Address { get; set; }
+
+        public string? City { get; set; }
+
+        public string? PaymentMethod { get; set; }
+
+        public decimal ShippingFee { get; set; }
+
+        public string? Carrier { get; set; }
+
+        public string? TrackingNumber { get; set; }
+
         public DateTime OrderDate { get; set; } = DateTime.UtcNow;
         public string Status { get; set; } = "Beklemede";
-
-
     }
 }

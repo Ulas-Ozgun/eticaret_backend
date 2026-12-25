@@ -18,12 +18,16 @@ namespace bitirme_projesi.Services
 
         public GeminiService(IConfiguration configuration)
         {
-            _apiKey = configuration["Gemini:ApiKey"] ?? throw new InvalidOperationException("Gemini:ApiKey configuration is missing.");
+            _apiKey = configuration["Gemini:ApiKey"] ?? "";
         }
+
+        public bool IsConfigured =>
+            !string.IsNullOrWhiteSpace(_apiKey) &&
+            !_apiKey.Contains("YOUR_", StringComparison.OrdinalIgnoreCase);
 
         public async Task<string> SummarizeReviews(List<string> reviews)
         {
-            if (reviews == null || reviews.Count == 0)
+            if (!IsConfigured || reviews == null || reviews.Count == 0)
                 return string.Empty;
 
             var prompt =

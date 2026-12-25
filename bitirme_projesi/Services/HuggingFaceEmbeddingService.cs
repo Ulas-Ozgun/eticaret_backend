@@ -1,8 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Pgvector;
 
@@ -10,26 +8,42 @@ namespace bitirme_projesi.Services
 {
     public class HuggingFaceEmbeddingService
     {
-        private static readonly Uri InferenceEndpoint = new("http://127.0.0.1:8000/embed");
-
         private readonly HttpClient _httpClient;
-        private readonly IHostEnvironment _env;
+        private readonly MediaStorage _media;
         private readonly ILogger<HuggingFaceEmbeddingService> _logger;
+        private readonly IConfiguration _config;
 
         public HuggingFaceEmbeddingService(
             HttpClient httpClient,
-            IHostEnvironment env,
-            ILogger<HuggingFaceEmbeddingService> logger)
+            MediaStorage media,
+            ILogger<HuggingFaceEmbeddingService> logger,
+            IConfiguration config)
         {
             _httpClient = httpClient;
-            _env = env;
+            _media = media;
             _logger = logger;
+            _config = config;
+        }
+
+        private bool IsEnabled =>
+            !string.Equals(_config["Embed:Enabled"], "false", StringComparison.OrdinalIgnoreCase);
+
+        private Uri InferenceEndpoint
+        {
+            get
+            {
+                var baseUrl = (_config["Embed:BaseUrl"] ?? "http://127.0.0.1:8000").TrimEnd('/');
+                return new Uri(baseUrl + "/embed");
+            }
         }
 
         public async Task<Vector?> GetImageEmbeddingAsync(
             IFormFile imageFile,
             CancellationToken cancellationToken = default)
         {
+            if (!IsEnabled)
+                return null;
+
             if (imageFile == null || imageFile.Length == 0)
             {
                 _logger.LogWarning("EmbeddingService: boş veya null IFormFile.");
@@ -60,6 +74,9 @@ namespace bitirme_projesi.Services
             string imageUrl,
             CancellationToken cancellationToken = default)
         {
+            if (!IsEnabled)
+                return null;
+
             if (string.IsNullOrWhiteSpace(imageUrl))
             {
                 _logger.LogWarning("EmbeddingService: imageUrl boş.");
@@ -99,22 +116,24 @@ namespace bitirme_projesi.Services
                         return null;
                     }
 
-                    var webRoot = _env is IWebHostEnvironment w && !string.IsNullOrEmpty(w.WebRootPath)
-                        ? w.WebRootPath
-                        : Path.Combine(_env.ContentRootPath, "wwwroot");
-
                     var relative = imageUrl.TrimStart('/', '\\').Replace('/', Path.DirectorySeparatorChar);
-                    var fullPath = Path.GetFullPath(Path.Combine(webRoot, relative));
+                    string? fullPath = null;
 
-                    if (!fullPath.StartsWith(Path.GetFullPath(webRoot), StringComparison.OrdinalIgnoreCase))
+                    foreach (var root in _media.SearchRoots())
                     {
-                        _logger.LogWarning("EmbeddingService: yol web kökünün dışında.");
-                        return null;
+                        var candidate = Path.GetFullPath(Path.Combine(root, relative));
+                        if (!candidate.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (File.Exists(candidate))
+                        {
+                            fullPath = candidate;
+                            break;
+                        }
                     }
 
-                    if (!File.Exists(fullPath))
+                    if (fullPath == null)
                     {
-                        _logger.LogWarning("EmbeddingService: dosya yok: {Path}", fullPath);
+                        _logger.LogWarning("EmbeddingService: dosya yok: {Path}", relative);
                         return null;
                     }
 
@@ -152,6 +171,9 @@ namespace bitirme_projesi.Services
                 };
                 request.Headers.Accept.Clear();
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                var embedKey = _config["Embed:Key"];
+                if (!string.IsNullOrWhiteSpace(embedKey))
+                    request.Headers.TryAddWithoutValidation("X-Embed-Key", embedKey);
 
                 using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 var body = await response.Content.ReadAsStringAsync(cancellationToken);

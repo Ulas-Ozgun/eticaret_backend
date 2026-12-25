@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 using bitirme_projesi.Data;
 using bitirme_projesi.Models;
 
@@ -24,6 +25,7 @@ namespace bitirme_projesi.Controllers
         }
 
         // 🔹 Yeni kategori ekle 
+        [Authorize(Roles = "Admin")]
         [HttpPost]
         public IActionResult AddCategory(Category category)
         {

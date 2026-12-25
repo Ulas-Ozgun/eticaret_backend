@@ -1,0 +1,11 @@
+bin/
+obj/
+ai_service/venv/
+ai_service/__pycache__/
+wwwroot/images/
+wwwroot/slider-images/
+bitirme_projesi.Tests/
+*.user
+.env
+.env.*
+secrets.json

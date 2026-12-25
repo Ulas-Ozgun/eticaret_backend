@@ -14,3 +14,10 @@ __pycache__/
 .env.*
 appsettings.*.local.json
 secrets.json
+backups/
+*.pem
+*.pfx
+*.p12
+*.key
+id_rsa
+id_ed25519

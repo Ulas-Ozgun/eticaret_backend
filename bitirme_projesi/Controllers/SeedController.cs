@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using bitirme_projesi.Data;
@@ -9,6 +10,7 @@ namespace bitirme_projesi.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize(Roles = "Admin")]
     public class SeedController : ControllerBase
     {
         private readonly AppDbContext _context;
@@ -27,8 +29,12 @@ namespace bitirme_projesi.Controllers
         [HttpGet("from-fashion-dataset")]
         public async Task<IActionResult> SeedFromFashionDataset(
             [FromQuery] string datasetPath = @"C:\Users\ulaso\Desktop\fashion-dataset",
-            [FromQuery] int countPerCategory = 200)
+            [FromQuery] int countPerCategory = 200,
+            [FromQuery] bool confirm = false)
         {
+            if (!confirm)
+                return BadRequest(new { message = "Toplu veri yükleme için confirm=true gönderin." });
+
             try
             {
                 var categories = await _context.Categories.ToListAsync();

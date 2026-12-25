@@ -1,4 +1,5 @@
 ﻿using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 
 namespace bitirme_projesi.Models
 {
@@ -13,7 +14,17 @@ namespace bitirme_projesi.Models
         public string? Email { get; set; }
 
         [Required]
+        [JsonIgnore]
         public string? Password { get; set; }
+
         public string Role { get; set; } = "User";
+
+        public bool SellerRequested { get; set; }
+
+        [JsonIgnore]
+        public string? PasswordResetToken { get; set; }
+
+        [JsonIgnore]
+        public DateTime? PasswordResetExpires { get; set; }
     }
 }
